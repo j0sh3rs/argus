@@ -31,16 +31,6 @@
       '/(^|/)charts/argus/Chart\\.yaml$/',
     ],
   },
-  // Chart.lock is generated, not hand-edited — regenerate it in the PR
-  // branch on every dependency bump so it never drifts from Chart.yaml.
-  postUpgradeTasks: {
-    commands: [
-      'helm repo add robusta https://robusta-charts.storage.googleapis.com',
-      'helm dependency update charts/argus',
-    ],
-    fileFilters: [
-      'charts/argus/Chart.lock',
-    ],
-    executionMode: 'branch',
-  },
+  // Chart.lock is not committed (see .gitignore): the exact pin in
+  // Chart.yaml is the single source of truth, so a bump PR is one file.
 }
