@@ -130,6 +130,31 @@ class IncidentMemory(Base):
         self.assertEqual(out, "- short")
 
 
+class RetainTriage(Base):
+    def test_same_verdict_retained_once_changed_verdict_again(self):
+        fw.HINDSIGHT_URL = "http://h"
+        fw._last_retained_sig.clear()
+        alert = {"labels": {"alertname": "A"}, "startsAt": "t"}
+        s = FakeSession()
+
+        def retain(text):
+            asyncio.run(fw._retain_triage(s, alert, "fp-dedupe", fw.Investigation(text, True)))
+
+        retain("**Verdict**: transient - blip")
+        retain("**Verdict**: transient - different prose")
+        self.assertEqual(len(s.calls), 1)
+        retain("**Verdict**: real - now broken")
+        self.assertEqual(len(s.calls), 2)
+        # the persisted memo still holds the latest verdict for resolutions
+        self.assertIn("real", fw._pop_triage("fp-dedupe"))
+
+    def test_failed_investigation_not_retained(self):
+        fw.HINDSIGHT_URL = "http://h"
+        s = FakeSession()
+        asyncio.run(fw._retain_triage(s, {"labels": {}}, "fp-x", fw.Investigation("_Holmes timed out_", False)))
+        self.assertEqual(s.calls, [])
+
+
 class Investigate(Base):
     def test_finish_reason_not_stop_is_not_ok(self):
         s = FakeSession()

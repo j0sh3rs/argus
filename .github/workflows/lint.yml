@@ -62,4 +62,5 @@ jobs:
 
       - name: ct lint
         if: steps.list-changed.outputs.changed == 'true'
-        run: ct lint --target-branch "${{ github.event.repository.default_branch }}" --validate-maintainers=false
+        # release-please bumps the version in its release PR, not in feature PRs.
+        run: ct lint --target-branch "${{ github.event.repository.default_branch }}" --validate-maintainers=false --check-version-increment=false
