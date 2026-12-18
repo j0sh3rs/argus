@@ -358,8 +358,8 @@ async def _transition_proposal(
     action: approve | reject | revise. Returns (row, status, message).
     The pending->processing claim is atomic, so two concurrent callers
     (Discord button + REST) can never both merge/close the PR.
-    A crash mid-transition leaves the row 'processing' (shortcut: no
-    reaper; fix by hand in SQLite).
+    A crash mid-transition leaves the row 'processing'; _main resets those
+    to 'pending' at boot (single writer then), so the human can retry.
     """
     if action not in ("approve", "reject", "revise"):
         raise ValueError(action)
@@ -1261,7 +1261,11 @@ async def _main() -> None:
 
     # Initialize DB on startup (creates tables if missing)
     with closing(_db()) as conn:
-        log.info("proposals db ready at %s", PROPOSALS_DB)
+        swept = conn.execute(
+            "UPDATE proposals SET status='pending' WHERE status='processing'"
+        ).rowcount
+        conn.commit()
+        log.info("proposals db ready at %s (reset %d stuck)", PROPOSALS_DB, swept)
 
     app = web.Application()
     app["session"] = ClientSession()
