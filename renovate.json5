@@ -7,6 +7,10 @@
     ':semanticCommits',
   ],
   dependencyDashboardTitle: 'Renovate Dashboard 🤖',
+  // Every dependency bump must publish a new chart: release.yml only fires
+  // when Chart.yaml's version changes. Supported by helmv3 (holmes) and
+  // helm-values (python image tag) but NOT by the regex pip-pin manager.
+  bumpVersion: 'patch',
   // This repo is a GitHub fork; Renovate skips forks unless told otherwise,
   // which is why it never opened a PR or onboarding branch here.
   forkProcessing: 'enabled',
