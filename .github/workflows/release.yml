@@ -1,31 +1,49 @@
 name: Release chart
 
-# Publishes charts/argus two ways whenever Chart.yaml's version changes on
-# main: a classic index.yaml on gh-pages (chart-releaser) and an OCI
-# artifact on ghcr.io (for anyone who wants oci://ghcr.io/j0sh3rs/argus).
-# Tags are plain "v{version}" (see cr.yaml) so home-ops's Renovate `flux`
-# manager can bump GitRepository.spec.ref.tag the same way it already
-# does for openviking.
+# release-please owns versioning: it reads conventional commits touching
+# charts/argus, keeps a release PR open that bumps Chart.yaml's version and
+# CHANGELOG.md, and on merge creates the vX.Y.Z tag + GitHub release
+# (tags match cr.yaml's "v{version}" so home-ops's Renovate `flux` manager
+# can bump GitRepository.spec.ref.tag). When it cut a release, the publish
+# job attaches the packaged chart to that release, updates the gh-pages
+# index.yaml (chart-releaser) and pushes an OCI artifact to ghcr.io
+# (oci://ghcr.io/j0sh3rs/argus/charts).
+#
+# Note: PRs created with GITHUB_TOKEN don't trigger other workflows, so the
+# release PR itself gets no lint/unit-tests run. Swap in a PAT as `token:`
+# below if branch protection requires checks on it.
 on:
   push:
     branches: [main]
-    paths:
-      - charts/argus/**
-      - cr.yaml
-      - .github/workflows/release.yml
   workflow_dispatch: {}
 
 permissions:
   contents: write
+  pull-requests: write
   packages: write
 
 jobs:
-  release:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.rp.outputs['charts/argus--release_created'] }}
+      tag: ${{ steps.rp.outputs['charts/argus--tag_name'] }}
+    steps:
+      - id: rp
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: needs.release-please.outputs.released == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout release tag
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.release-please.outputs.tag }}
           fetch-depth: 0
 
       - name: Configure git
@@ -36,33 +54,40 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
 
+      - name: Install chart-releaser (cr)
+        uses: helm/chart-releaser-action@v1
+        with:
+          install_only: true
+
       - name: Add chart dependency repos
         run: |
           helm repo add robusta https://robusta-charts.storage.googleapis.com
           helm repo update
 
-      - name: Build chart dependencies
-        run: helm dependency build charts/argus
+      - name: Package chart
+        run: |
+          helm dependency build charts/argus
+          helm package charts/argus --destination .cr-release-packages
 
-      # Creates a GitHub Release per bumped Chart.yaml version and
-      # publishes/updates the gh-pages index.yaml.
-      - name: Run chart-releaser
-        uses: helm/chart-releaser-action@v1
-        with:
-          config: cr.yaml
+      # The release already exists (release-please created it), so chart-releaser's
+      # own upload would skip it; attach the package ourselves, then let cr
+      # regenerate the gh-pages index from the release assets.
+      - name: Attach package to release and update gh-pages index
         env:
-          CR_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: |
+          gh release upload "$TAG" .cr-release-packages/*.tgz --clobber
+          cr index --config cr.yaml \
+            --owner "${{ github.repository_owner }}" \
+            --token "$GH_TOKEN" \
+            --package-path .cr-release-packages \
+            --push
 
       - name: Push to GHCR (OCI)
         run: |
-          shopt -s nullglob
-          packages=(.cr-release-packages/*.tgz)
-          if [ ${#packages[@]} -eq 0 ]; then
-            echo "No new chart package this run; skipping OCI push."
-            exit 0
-          fi
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io \
             --username "${{ github.actor }}" --password-stdin
-          for pkg in "${packages[@]}"; do
+          for pkg in .cr-release-packages/*.tgz; do
             helm push "$pkg" "oci://ghcr.io/${{ github.repository_owner }}/argus/charts"
           done

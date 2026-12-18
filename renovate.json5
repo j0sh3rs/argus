@@ -7,10 +7,17 @@
     ':semanticCommits',
   ],
   dependencyDashboardTitle: 'Renovate Dashboard 🤖',
-  // Every dependency bump must publish a new chart: release.yml only fires
-  // when Chart.yaml's version changes. Supported by helmv3 (holmes) and
-  // helm-values (python image tag) but NOT by the regex pip-pin manager.
-  bumpVersion: 'patch',
+  // release-please (release.yml) owns the chart version and only counts
+  // feat/fix/breaking commits. Renovate's default `chore(deps)` would never
+  // trigger a release, so dependency bumps that change the shipped chart
+  // are `fix(deps)` -> patch release PR.
+  packageRules: [
+    {
+      matchManagers: ['helmv3', 'helm-values', 'custom.regex'],
+      semanticCommitType: 'fix',
+      semanticCommitScope: 'deps',
+    },
+  ],
   // This repo is a GitHub fork; Renovate skips forks unless told otherwise,
   // which is why it never opened a PR or onboarding branch here.
   forkProcessing: 'enabled',
