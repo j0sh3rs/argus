@@ -3,6 +3,34 @@ entries:
   argus:
   - apiVersion: v2
     appVersion: 0.1.0
+    created: "2026-12-18T19:06:17.512706795Z"
+    dependencies:
+    - name: holmes
+      repository: https://robusta-charts.storage.googleapis.com
+      version: '>=0.26.0'
+    description: 'HolmesGPT-based SRE triage agent for Kubernetes. Receives Alertmanager
+      webhooks, investigates firing alerts via HolmesGPT (pointed at an OpenAI-compatible
+      LLM gateway), and posts triage summaries to Discord. '
+    digest: 5efd1d3e7e003662b2d57d059369088b4b56f6d18eca6e078f56c4ad29358ef2
+    home: https://github.com/olivecasazza/argus
+    keywords:
+    - sre
+    - triage
+    - alerting
+    - holmesgpt
+    - kubernetes
+    - discord
+    maintainers:
+    - name: olive
+    name: argus
+    sources:
+    - https://github.com/olivecasazza/argus
+    type: application
+    urls:
+    - https://github.com/j0sh3rs/argus/releases/download/v0.1.8/argus-0.1.8.tgz
+    version: 0.1.8
+  - apiVersion: v2
+    appVersion: 0.1.0
     created: "2026-12-18T19:02:25.926715522Z"
     dependencies:
     - name: holmes
@@ -197,4 +225,4 @@ entries:
     urls:
     - https://github.com/j0sh3rs/argus/releases/download/v0.1.1/argus-0.1.1.tgz
     version: 0.1.1
-generated: "2026-12-18T19:02:25.926751827Z"
+generated: "2026-12-18T19:06:17.512740485Z"
