@@ -322,6 +322,25 @@ def _extract_pr(triage: str) -> Optional[tuple[str, str, int]]:
 _last_triage: dict[str, str] = {}
 _LAST_TRIAGE_MAX = 500
 
+# fingerprint -> signature of the last triage retained to Hindsight. Unlike
+# _last_triage it survives resolution, so an alert that flaps (fires, resolves,
+# re-fires with the same conclusion) is retained once, not once per firing.
+# shortcut: in-memory, so a forwarder restart retains one repeat per fingerprint.
+_last_retained_sig: dict[str, str] = {}
+
+
+def _triage_signature(analysis: str) -> str:
+    """Verdict word plus root-cause text, case/whitespace-normalised.
+
+    Falls back to the whole analysis when the structured fields are absent.
+    """
+    text = re.sub(r"[*_`]", "", analysis)
+    verdict = re.search(r"verdict\W{0,4}\s*(real|cascade|transient)", text, re.I)
+    cause = re.search(r"root[\s-]*cause\W{0,4}\s*(.+?)(?:\n\s*\n|\n\s*-?\s*action|$)", text, re.I | re.S)
+    if verdict and cause:
+        text = f"{verdict.group(1)}|{cause.group(1)}"
+    return re.sub(r"\s+", " ", text).strip().lower()
+
 # Label keys that identify *what* broke, in priority order, for recall queries.
 _SUBJECT_LABELS = (
     "deployment", "statefulset", "daemonset", "job_name", "pod",
@@ -469,6 +488,13 @@ async def _retain_triage(
     _last_triage[fp] = analysis
     while len(_last_triage) > _LAST_TRIAGE_MAX:
         _last_triage.pop(next(iter(_last_triage)))
+    sig = _triage_signature(analysis)
+    if _last_retained_sig.get(fp) == sig:
+        log.info("retain skipped: triage for %s unchanged since last retained", fp[:12])
+        return
+    _last_retained_sig[fp] = sig
+    while len(_last_retained_sig) > _LAST_TRIAGE_MAX:
+        _last_retained_sig.pop(next(iter(_last_retained_sig)))
     started = alert.get("startsAt", "")
     summary = alert.get("annotations", {}).get("summary") or alert.get(
         "annotations", {}
