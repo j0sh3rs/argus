@@ -7,6 +7,33 @@
     ':semanticCommits',
   ],
   dependencyDashboardTitle: 'Renovate Dashboard 🤖',
+  // release-please (release.yml) owns the chart version and only counts
+  // feat/fix/breaking commits. Renovate's default `chore(deps)` would never
+  // trigger a release, so dependency bumps that change the shipped chart
+  // are `fix(deps)` -> patch release PR.
+  packageRules: [
+    {
+      matchManagers: ['helmv3', 'helm-values', 'custom.regex'],
+      semanticCommitType: 'fix',
+      semanticCommitScope: 'deps',
+    },
+  ],
+  // This repo is a GitHub fork; Renovate skips forks unless told otherwise,
+  // which is why it never opened a PR or onboarding branch here.
+  forkProcessing: 'enabled',
+  // forwarder.pythonDeps in values.yaml are pip pins the helm-values manager
+  // can't see; each is annotated `# renovate: datasource=pypi depName=...`.
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: [
+        '/(^|/)charts/argus/values\\.yaml$/',
+      ],
+      matchStrings: [
+        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s+\\S+: "(?<currentValue>[^"]+)"',
+      ],
+    },
+  ],
   // Chart.yaml's `dependencies:` block (the holmes subchart pin) is the
   // only thing Renovate needs to watch here — everything else in the
   // repo is either the forwarder's stdlib-only Python or plain YAML.
@@ -15,16 +42,6 @@
       '/(^|/)charts/argus/Chart\\.yaml$/',
     ],
   },
-  // Chart.lock is generated, not hand-edited — regenerate it in the PR
-  // branch on every dependency bump so it never drifts from Chart.yaml.
-  postUpgradeTasks: {
-    commands: [
-      'helm repo add robusta https://robusta-charts.storage.googleapis.com',
-      'helm dependency update charts/argus',
-    ],
-    fileFilters: [
-      'charts/argus/Chart.lock',
-    ],
-    executionMode: 'branch',
-  },
+  // Chart.lock is not committed (see .gitignore): the exact pin in
+  // Chart.yaml is the single source of truth, so a bump PR is one file.
 }

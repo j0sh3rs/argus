@@ -1,6 +1,8 @@
-# Downloaded chart dependencies (tgz + unpacked). Chart.lock IS committed
-# so dependency versions are pinned and reproducible.
+# Downloaded chart dependencies (tgz + unpacked). Chart.lock is NOT
+# committed: Chart.yaml pins holmes exactly, and a lock Renovate can't
+# regenerate (hosted app) would drift and ship the old version.
 charts/*/charts/
+charts/*/Chart.lock
 *.tgz
 
 # Python bytecode
