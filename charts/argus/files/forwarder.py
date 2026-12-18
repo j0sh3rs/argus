@@ -330,15 +330,17 @@ _last_retained_sig: dict[str, str] = {}
 
 
 def _triage_signature(analysis: str) -> str:
-    """Verdict word plus root-cause text, case/whitespace-normalised.
+    """The triage verdict (real/cascade/transient), else the normalised text.
 
-    Falls back to the whole analysis when the structured fields are absent.
+    Root-cause prose is deliberately not compared: replayed over 133 stored
+    triages it never repeated verbatim, so comparing it suppressed nothing
+    (the verdict alone suppressed 32%). shortcut: a changed root cause under
+    an unchanged verdict is not re-retained, upgrade if that proves costly.
     """
     text = re.sub(r"[*_`]", "", analysis)
     verdict = re.search(r"verdict\W{0,4}\s*(real|cascade|transient)", text, re.I)
-    cause = re.search(r"root[\s-]*cause\W{0,4}\s*(.+?)(?:\n\s*\n|\n\s*-?\s*action|$)", text, re.I | re.S)
-    if verdict and cause:
-        text = f"{verdict.group(1)}|{cause.group(1)}"
+    if verdict:
+        return verdict.group(1).lower()
     return re.sub(r"\s+", " ", text).strip().lower()
 
 # Label keys that identify *what* broke, in priority order, for recall queries.
