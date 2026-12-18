@@ -639,7 +639,19 @@ async def _investigate(
         if resp.status >= 400:
             body = await resp.text()
             return f"_Holmes returned HTTP {resp.status}: {body[:300]}_"
-        return _extract_analysis(await resp.json())
+        data = await resp.json()
+        analysis = _extract_analysis(data)
+        # Holmes reports why the final LLM call stopped. Anything but "stop"
+        # (e.g. "tool_calls" after max_steps, "length") means the loop ended
+        # mid-investigation and `analysis` is leftover model text, not a verdict.
+        meta = data.get("metadata") if isinstance(data, dict) else None
+        finish = meta.get("finish_reason") if isinstance(meta, dict) else None
+        if finish and finish != "stop":
+            return (
+                f"_Holmes ended without a verdict (finish_reason={finish}); "
+                f"investigation incomplete. Last output:_\n{analysis[:500]}"
+            )
+        return analysis
     except asyncio.TimeoutError:
         return f"_Holmes timed out after {HOLMES_TIMEOUT}s_"
     except Exception as exc:  # noqa: BLE001
@@ -974,10 +986,14 @@ async def _triage(session: ClientSession, alert: dict[str, Any]) -> None:
             f"proposed fix #{proposal_id} {pr_url}",
         )
     else:
-        _triaged = f":white_check_mark: **Triage** `{alertname}`\n{analysis}"
+        if analysis.startswith("_Holmes"):
+            _triaged = f":warning: **Triage inconclusive** `{alertname}`\n{analysis}"
+            log.warning("triage inconclusive: %s", alertname)
+        else:
+            _triaged = f":white_check_mark: **Triage** `{alertname}`\n{analysis}"
+            log.info("triage done: %s (no PR proposed)", alertname)
         await _post_discord(session, webhook, _triaged)
         await _post_slack(session, slack_channel, _triaged)
-        log.info("triage done: %s (no PR proposed)", alertname)
         await _post_changelog(
             session,
             f":memo: triaged `{alertname}` ({severity}) → {_no_pr_reason()}",
