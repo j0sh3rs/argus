@@ -7,6 +7,22 @@
     ':semanticCommits',
   ],
   dependencyDashboardTitle: 'Renovate Dashboard 🤖',
+  // This repo is a GitHub fork; Renovate skips forks unless told otherwise,
+  // which is why it never opened a PR or onboarding branch here.
+  forkProcessing: 'enabled',
+  // forwarder.pythonDeps in values.yaml are pip pins the helm-values manager
+  // can't see; each is annotated `# renovate: datasource=pypi depName=...`.
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: [
+        '/(^|/)charts/argus/values\\.yaml$/',
+      ],
+      matchStrings: [
+        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s+\\S+: "(?<currentValue>[^"]+)"',
+      ],
+    },
+  ],
   // Chart.yaml's `dependencies:` block (the holmes subchart pin) is the
   // only thing Renovate needs to watch here — everything else in the
   // repo is either the forwarder's stdlib-only Python or plain YAML.

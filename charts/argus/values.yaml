@@ -16,7 +16,9 @@ forwarder:
   # every other dependency in this repo (Chart.lock, GH Actions digests).
   # Bump deliberately, same as any other dependency bump.
   pythonDeps:
+    # renovate: datasource=pypi depName=aiohttp
     aiohttp: "3.14.3"
+    # renovate: datasource=pypi depName=discord.py
     discordpy: "2.7.1"
 
   # Pod-level hardening. Forwarder has no cluster RBAC and doesn't need
@@ -64,11 +66,11 @@ forwarder:
   # channel) — prefer discordChannelSecrets below over setting these
   # directly, which lands the URL in plaintext values/manifests.
   discordChannels:
-    default: ""   # DISCORD_WEBHOOK_DEFAULT — required fallback
-    critical: ""  # DISCORD_WEBHOOK_CRITICAL
-    warning: ""   # DISCORD_WEBHOOK_WARNING
-    info: ""      # DISCORD_WEBHOOK_INFO (empty = skip info channel)
-    deals: ""     # DISCORD_WEBHOOK_DEALS
+    default: "" # DISCORD_WEBHOOK_DEFAULT — required fallback
+    critical: "" # DISCORD_WEBHOOK_CRITICAL
+    warning: "" # DISCORD_WEBHOOK_WARNING
+    info: "" # DISCORD_WEBHOOK_INFO (empty = skip info channel)
+    deals: "" # DISCORD_WEBHOOK_DEALS
 
   # Secret-sourced override for discordChannels.{critical,warning,info,deals}.
   # When set for a channel, takes precedence over the plaintext value in
@@ -92,7 +94,7 @@ forwarder:
   # = feature off. apiKeySecret is a {name,key} secretKeyRef for the bearer
   # key (omit for an unauthenticated Hindsight).
   hindsight:
-    url: ""  # e.g. http://hindsight-api.hindsight.svc.cluster.local:8888
+    url: "" # e.g. http://hindsight-api.hindsight.svc.cluster.local:8888
     bank: incidents
     # Cap on recalled text injected into the prompt (context budget).
     recallMaxChars: 1500
@@ -156,7 +158,7 @@ forwarder:
   # Slack dual-emit: name of a secret holding SLACK_BOT_TOKEN and
   # SLACK_CHANNEL_{CRITICAL,WARNING,INFO,CHANGELOG}. When set, every alert +
   # changelog post also goes to Slack (chat.postMessage). Empty = Discord only.
-  slackSecret: ""  # e.g. "slack-credentials"
+  slackSecret: "" # e.g. "slack-credentials"
   # GitHub PAT for merge-on-approve. When unset, approves mark status
   # 'approved-pending-merge' but don't merge — useful for staging the flow
   # before granting the PAT.
@@ -168,7 +170,7 @@ forwarder:
   proposalsStorage:
     enabled: true
     size: 100Mi
-    storageClassName: ""  # empty = cluster default
+    storageClassName: "" # empty = cluster default
   proposalsDbPath: /data/proposals.db
 
   # Forwarder has NO cluster RBAC — Holmes owns the investigation tools.
@@ -256,7 +258,7 @@ holmes:
   # via GCP Secret Manager + ESO.
   mcpAddons:
     github:
-      enabled: false  # flip via nixlab values once the PAT is provisioned
+      enabled: false # flip via nixlab values once the PAT is provisioned
       auth:
         secretName: argus-github
         secretKey: token
@@ -267,7 +269,7 @@ holmes:
   # Watches HealthCheck CRDs and reconciles — lets us schedule proactive
   # checks in addition to reactive webhook-driven triage.
   operator:
-    enabled: false  # opt-in; enable once triage quality is trusted
+    enabled: false # opt-in; enable once triage quality is trusted
 
   # Point Holmes at omniroute (OpenAI-compatible gateway).
   # `auto` is omniroute's virtual model ID — LKGP-scored across providers.

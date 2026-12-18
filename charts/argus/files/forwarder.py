@@ -38,7 +38,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 from urllib.parse import quote, urlparse
 
 from aiohttp import ClientSession, ClientTimeout, web
@@ -161,6 +161,27 @@ def _resolve_webhook(severity: str) -> str:
     return CHANNEL_WEBHOOKS.get(severity, _DEFAULT_WEBHOOK)
 
 
+async def _notify(
+    session: ClientSession,
+    severity: str,
+    text: str,
+    *,
+    components: Optional[dict[str, Any]] = None,
+) -> None:
+    """Send to every sink for this severity. Buttons are Discord-only."""
+    await _post_discord(session, _resolve_webhook(severity), text, components)
+    await _post_slack(session, _slack_channel(severity), text)
+
+
+def _sinks() -> tuple[bool, bool]:
+    """(discord, slack) — whether any alert sink is configured."""
+    has_discord = bool(_DEFAULT_WEBHOOK) or any(CHANNEL_WEBHOOKS.values())
+    has_slack = bool(SLACK_BOT_TOKEN) and (
+        any(SLACK_CHANNELS.values()) or bool(SLACK_CHANGELOG_CHANNEL)
+    )
+    return has_discord, has_slack
+
+
 def _resolve_repo(namespace: str) -> str | None:
     if not REPO_MAPPINGS:
         return None
@@ -219,6 +240,12 @@ def _db() -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
         CREATE INDEX IF NOT EXISTS idx_proposals_fingerprint ON proposals(fingerprint);
+
+        CREATE TABLE IF NOT EXISTS triage_memo (
+            fingerprint TEXT PRIMARY KEY,
+            analysis TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS approvals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -305,6 +332,70 @@ def _set_proposal_status(
         ).fetchone()
 
 
+class ProposalNotFound(Exception):
+    pass
+
+
+class ProposalNotPending(Exception):
+    def __init__(self, row: sqlite3.Row) -> None:
+        super().__init__(row["status"])
+        self.row = row
+
+
+_TRANSITION_EMOJI = {
+    "merged": ":white_check_mark:",
+    "approved-pending-merge": ":white_check_mark:",
+    "rejected": ":no_entry:",
+    "needs-revision": ":pencil:",
+}
+
+
+async def _transition_proposal(
+    session: ClientSession, proposal_id: int, action: str, actor: str, note: str = ""
+) -> tuple[Optional[sqlite3.Row], str, str]:
+    """The one place a proposal moves out of 'pending'.
+
+    action: approve | reject | revise. Returns (row, status, message).
+    The pending->processing claim is atomic, so two concurrent callers
+    (Discord button + REST) can never both merge/close the PR.
+    A crash mid-transition leaves the row 'processing' (shortcut: no
+    reaper; fix by hand in SQLite).
+    """
+    if action not in ("approve", "reject", "revise"):
+        raise ValueError(action)
+    with closing(_db()) as conn:
+        claimed = conn.execute(
+            "UPDATE proposals SET status='processing', actor=?, updated_at=? "
+            "WHERE id=? AND status='pending'",
+            (actor, _now(), proposal_id),
+        ).rowcount
+        conn.commit()
+    row = _get_proposal(proposal_id)
+    if row is None:
+        raise ProposalNotFound(proposal_id)
+    if not claimed:
+        raise ProposalNotPending(row)
+
+    if action == "approve":
+        merged, msg = await _merge_pr(session, row["repo"], row["pr_number"])
+        status = "merged" if merged else "approved-pending-merge"
+    elif action == "reject":
+        _, msg = await _close_pr(session, row["repo"], row["pr_number"])
+        status = "rejected"
+    else:
+        status, msg = "needs-revision", "human requested revision"
+    full = f"{note} ({msg})" if note else msg
+
+    updated = _set_proposal_status(proposal_id, status, actor, full)
+    await _retain_proposal_outcome(session, row, status, actor, full)
+    await _post_changelog(
+        session,
+        f"{_TRANSITION_EMOJI[status]} **{status}** #{proposal_id} "
+        f"`{row['alertname']}` by {actor} → {row['pr_url']}",
+    )
+    return updated, status, msg
+
+
 def _extract_pr(triage: str) -> Optional[tuple[str, str, int]]:
     """Pull (repo, pr_url, pr_number) out of Holmes's triage response."""
     m = _PR_URL_RE.search(triage)
@@ -318,13 +409,46 @@ def _extract_pr(triage: str) -> Optional[tuple[str, str, int]]:
 #  Phase 6: incident memory (Hindsight recall + retain)
 # --------------------------------------------------------------------------- #
 
-# fingerprint -> latest triage text, so a resolution can carry its verdict.
-_last_triage: dict[str, str] = {}
-_LAST_TRIAGE_MAX = 500
+# Latest triage per fingerprint, so a resolution can carry its verdict.
+# Persisted (not in-memory) so a pod restart between firing and resolution
+# doesn't drop it.
+_TRIAGE_MEMO_TTL = 7 * 86400
+
+
+def _remember_triage(fp: str, analysis: str) -> None:
+    with closing(_db()) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO triage_memo(fingerprint,analysis,created_at) "
+            "VALUES (?,?,?)",
+            (fp, analysis, _now()),
+        )
+        cutoff = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - _TRIAGE_MEMO_TTL)
+        )
+        conn.execute("DELETE FROM triage_memo WHERE created_at < ?", (cutoff,))
+        conn.commit()
+
+
+def _pop_triage(fp: str) -> str:
+    with closing(_db()) as conn:
+        row = conn.execute(
+            "SELECT analysis FROM triage_memo WHERE fingerprint=?", (fp,)
+        ).fetchone()
+        conn.execute("DELETE FROM triage_memo WHERE fingerprint=?", (fp,))
+        conn.commit()
+        return row[0] if row else ""
+
+
+class Investigation(NamedTuple):
+    """Holmes outcome. ok=False: `text` is an error note, not a verdict."""
+
+    text: str
+    ok: bool
 
 # fingerprint -> signature of the last triage retained to Hindsight. Unlike
-# _last_triage it survives resolution, so an alert that flaps (fires, resolves,
+# the triage memo it survives resolution, so an alert that flaps (fires, resolves,
 # re-fires with the same conclusion) is retained once, not once per firing.
+_LAST_TRIAGE_MAX = 500
 # shortcut: in-memory, so a forwarder restart retains one repeat per fingerprint.
 _last_retained_sig: dict[str, str] = {}
 
@@ -362,6 +486,37 @@ def _hindsight_memories_url(suffix: str = "") -> str:
     return f"{HINDSIGHT_URL}/v1/default/banks/{bank}/memories{suffix}"
 
 
+async def _hindsight_post(
+    session: ClientSession,
+    suffix: str,
+    payload: dict[str, Any],
+    what: str,
+    *,
+    empty_on_404: bool = False,
+) -> Optional[dict[str, Any]]:
+    """POST to the Hindsight bank. The only place that knows URL/auth/errors.
+
+    Returns the JSON body, or None on any failure (logged, never raised).
+    empty_on_404 treats a missing bank (nothing retained yet) as {}.
+    """
+    try:
+        resp = await session.post(
+            _hindsight_memories_url(suffix),
+            json=payload,
+            headers=_hindsight_headers(),
+            timeout=ClientTimeout(total=HINDSIGHT_TIMEOUT),
+        )
+        if resp.status == 404 and empty_on_404:
+            return {}
+        if resp.status >= 400:
+            log.warning("hindsight %s HTTP %d: %s", what, resp.status, (await resp.text())[:200])
+            return None
+        return await resp.json()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("hindsight %s failed: %s", what, exc)
+        return None
+
+
 def _alert_subject(labels: dict[str, Any]) -> str:
     parts = [f"{k}={labels[k]}" for k in _SUBJECT_LABELS if labels.get(k)]
     return ", ".join(parts[:3])
@@ -379,8 +534,10 @@ def _alert_tags(labels: dict[str, Any], kind: str) -> list[str]:
     return tags
 
 
-async def _recall_incidents(session: ClientSession, alert: dict[str, Any]) -> str:
-    """Prior incidents relevant to this alert, as a bullet list ('' if none)."""
+async def _recall_incidents(
+    session: ClientSession, alert: dict[str, Any]
+) -> Optional[str]:
+    """Prior incidents for this alert as a bullet list; '' if none, None if recall failed."""
     if not HINDSIGHT_URL:
         return ""
     labels = alert.get("labels", {})
@@ -393,22 +550,16 @@ async def _recall_incidents(session: ClientSession, alert: dict[str, Any]) -> st
         + (f" ({subject})" if subject else "")
         + ": what was the root cause, and what fixed or resolved it?"
     )
-    try:
-        resp = await session.post(
-            _hindsight_memories_url("/recall"),
-            json={"query": query, "budget": "low", "max_tokens": 1024},
-            headers=_hindsight_headers(),
-            timeout=ClientTimeout(total=HINDSIGHT_TIMEOUT),
-        )
-        if resp.status == 404:  # bank not created yet (no incidents retained)
-            return ""
-        if resp.status >= 400:
-            log.warning("hindsight recall HTTP %d: %s", resp.status, (await resp.text())[:200])
-            return ""
-        results = (await resp.json()).get("results") or []
-    except Exception as exc:  # noqa: BLE001
-        log.warning("hindsight recall failed: %s", exc)
-        return ""
+    body = await _hindsight_post(
+        session,
+        "/recall",
+        {"query": query, "budget": "low", "max_tokens": 1024},
+        "recall",
+        empty_on_404=True,
+    )
+    if body is None:
+        return None
+    results = body.get("results") or []
 
     lines: list[str] = []
     used = 0
@@ -455,19 +606,10 @@ async def _retain(
     }
     if HINDSIGHT_STRATEGY:
         item["strategy"] = HINDSIGHT_STRATEGY
-    try:
-        resp = await session.post(
-            _hindsight_memories_url(),
-            json={"items": [item], "async": True},
-            headers=_hindsight_headers(),
-            timeout=ClientTimeout(total=HINDSIGHT_TIMEOUT),
-        )
-        if resp.status >= 400:
-            log.warning("hindsight retain %s HTTP %d: %s", kind, resp.status, (await resp.text())[:200])
-        else:
-            log.info("hindsight retain %s %s", kind, document_id)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("hindsight retain %s failed: %s", kind, exc)
+    if await _hindsight_post(
+        session, "", {"items": [item], "async": True}, f"retain {kind}"
+    ) is not None:
+        log.info("hindsight retain %s %s", kind, document_id)
 
 
 def _alert_header(alert: dict[str, Any]) -> str:
@@ -483,13 +625,12 @@ def _alert_header(alert: dict[str, Any]) -> str:
 
 
 async def _retain_triage(
-    session: ClientSession, alert: dict[str, Any], fp: str, analysis: str
+    session: ClientSession, alert: dict[str, Any], fp: str, inv: Investigation
 ) -> None:
-    if analysis.startswith("_Holmes"):  # timeout/HTTP error, not a triage
+    if not inv.ok:  # timeout/HTTP error, not a triage
         return
-    _last_triage[fp] = analysis
-    while len(_last_triage) > _LAST_TRIAGE_MAX:
-        _last_triage.pop(next(iter(_last_triage)))
+    analysis = inv.text
+    _remember_triage(fp, analysis)
     sig = _triage_signature(analysis)
     if _last_retained_sig.get(fp) == sig:
         log.info("retain skipped: triage for %s unchanged since last retained", fp[:12])
@@ -532,7 +673,7 @@ async def _retain_resolution(session: ClientSession, alert: dict[str, Any]) -> N
     started = alert.get("startsAt", "")
     ended = alert.get("endsAt", "")
     dur = _duration(started, ended)
-    triage = _last_triage.pop(fp, "")
+    triage = _pop_triage(fp)
     content = (
         f"{_alert_header(alert)} resolved at {ended or 'unknown time'}"
         + (f" after firing for {dur}" if dur else "")
@@ -657,7 +798,7 @@ def _extract_analysis(data: Any) -> str:
 
 async def _investigate(
     session: ClientSession, alert: dict[str, Any], history: str = ""
-) -> str:
+) -> Investigation:
     try:
         resp = await session.post(
             f"{HOLMES_URL}/api/chat",
@@ -666,7 +807,7 @@ async def _investigate(
         )
         if resp.status >= 400:
             body = await resp.text()
-            return f"_Holmes returned HTTP {resp.status}: {body[:300]}_"
+            return Investigation(f"_Holmes returned HTTP {resp.status}: {body[:300]}_", False)
         data = await resp.json()
         analysis = _extract_analysis(data)
         # Holmes reports why the final LLM call stopped. Anything but "stop"
@@ -675,15 +816,16 @@ async def _investigate(
         meta = data.get("metadata") if isinstance(data, dict) else None
         finish = meta.get("finish_reason") if isinstance(meta, dict) else None
         if finish and finish != "stop":
-            return (
+            return Investigation(
                 f"_Holmes ended without a verdict (finish_reason={finish}); "
-                f"investigation incomplete. Last output:_\n{analysis[:500]}"
+                f"investigation incomplete. Last output:_\n{analysis[:500]}",
+                False,
             )
-        return analysis
+        return Investigation(analysis, True)
     except asyncio.TimeoutError:
-        return f"_Holmes timed out after {HOLMES_TIMEOUT}s_"
+        return Investigation(f"_Holmes timed out after {HOLMES_TIMEOUT}s_", False)
     except Exception as exc:  # noqa: BLE001
-        return f"_Holmes unreachable: {exc}_"
+        return Investigation(f"_Holmes unreachable: {exc}_", False)
 
 
 # --------------------------------------------------------------------------- #
@@ -691,18 +833,25 @@ async def _investigate(
 # --------------------------------------------------------------------------- #
 
 
-async def _post_discord(session: ClientSession, webhook: str, content: str) -> None:
+async def _post_discord(
+    session: ClientSession,
+    webhook: str,
+    content: str,
+    components: Optional[dict[str, Any]] = None,
+) -> None:
+    """Webhook post, chunked to Discord's cap; buttons ride on the last chunk."""
     if not webhook:
         return
-    pos = 0
-    while pos < len(content):
-        chunk = content[pos : pos + DISCORD_MAX]
-        pos += DISCORD_MAX
+    chunks = [content[i : i + DISCORD_MAX] for i in range(0, len(content), DISCORD_MAX)]
+    for n, chunk in enumerate(chunks):
+        payload: dict[str, Any] = {"content": chunk, "username": "argus"}
+        if components and n == len(chunks) - 1:
+            payload.update(components)
         for attempt in range(3):
             try:
                 resp = await session.post(
                     webhook,
-                    json={"content": chunk, "username": "argus"},
+                    json=payload,
                     timeout=ClientTimeout(total=30),
                 )
                 if resp.status == 429:
@@ -844,18 +993,9 @@ async def _handle_button(interaction: "Any", http_session: ClientSession) -> Non
     except ValueError:
         return
 
-    row = _get_proposal(proposal_id)
-    if not row:
+    if action not in _ACTION_HEAD:
         await interaction.response.send_message(
-            f":x: proposal {proposal_id} not found", ephemeral=True
-        )
-        return
-
-    if row["status"] != "pending":
-        await interaction.response.send_message(
-            f":information_source: proposal {proposal_id} already "
-            f"{row['status']} by {row['actor']}",
-            ephemeral=True,
+            f":x: unknown action '{action}'", ephemeral=True
         )
         return
 
@@ -865,54 +1005,33 @@ async def _handle_button(interaction: "Any", http_session: ClientSession) -> Non
         or "discord-user"
     )
 
-    if action == "approve":
-        merged, msg = await _merge_pr(http_session, row["repo"], row["pr_number"])
-        status = "merged" if merged else "approved-pending-merge"
-        _set_proposal_status(proposal_id, status, actor, msg)
-        await _retain_proposal_outcome(http_session, row, status, actor, msg)
+    try:
+        row, _, msg = await _transition_proposal(
+            http_session, proposal_id, action, actor
+        )
+    except ProposalNotFound:
         await interaction.response.send_message(
-            f":white_check_mark: **Approved** by {actor} — {msg}\n"
-            f"`{row['alertname']}` → {row['pr_url']}"
+            f":x: proposal {proposal_id} not found", ephemeral=True
         )
-        await _post_changelog(
-            http_session,
-            f":white_check_mark: **{status}** #{proposal_id} "
-            f"`{row['alertname']}` by {actor} → {row['pr_url']}",
-        )
-    elif action == "reject":
-        _, msg = await _close_pr(http_session, row["repo"], row["pr_number"])
-        _set_proposal_status(proposal_id, "rejected", actor, msg)
-        await _retain_proposal_outcome(http_session, row, "rejected", actor, msg)
+        return
+    except ProposalNotPending as exc:
         await interaction.response.send_message(
-            f":no_entry: **Rejected** by {actor} — {msg}\n"
-            f"`{row['alertname']}` → {row['pr_url']}"
+            f":information_source: proposal {proposal_id} already "
+            f"{exc.row['status']} by {exc.row['actor']}",
+            ephemeral=True,
         )
-        await _post_changelog(
-            http_session,
-            f":no_entry: **rejected** #{proposal_id} "
-            f"`{row['alertname']}` by {actor}",
-        )
-    elif action == "revise":
-        _set_proposal_status(
-            proposal_id, "needs-revision", actor, "human requested revision"
-        )
-        await _retain_proposal_outcome(
-            http_session, row, "needs-revision", actor, ""
-        )
-        await _post_changelog(
-            http_session,
-            f":pencil: **revision requested** #{proposal_id} "
-            f"`{row['alertname']}` by {actor}",
-        )
-        await interaction.response.send_message(
-            f":pencil: **Revision requested** by {actor} for proposal "
-            f"{proposal_id} (`{row['alertname']}`). Holmes will be asked "
-            f"to revise on the next firing."
-        )
-    else:
-        await interaction.response.send_message(
-            f":x: unknown action '{action}'", ephemeral=True
-        )
+        return
+    await interaction.response.send_message(
+        f"{_ACTION_HEAD[action]} by {actor} — {msg}\n"
+        f"`{row['alertname']}` → {row['pr_url']}"
+    )
+
+
+_ACTION_HEAD = {
+    "approve": ":white_check_mark: **Approved**",
+    "reject": ":no_entry: **Rejected**",
+    "revise": ":pencil: **Revision requested**",
+}
 
 
 def _button_view(proposal_id: int) -> dict[str, Any]:
@@ -961,8 +1080,6 @@ async def _triage(session: ClientSession, alert: dict[str, Any]) -> None:
     severity = labels.get("severity", "unknown")
     namespace = labels.get("namespace", "")
     fp = _fingerprint(alert)
-    webhook = _resolve_webhook(severity)
-    slack_channel = _slack_channel(severity)
 
     if _is_duplicate(fp):
         log.info("dedupe %s %s", alertname, fp)
@@ -970,12 +1087,12 @@ async def _triage(session: ClientSession, alert: dict[str, Any]) -> None:
 
     log.info("triage start: %s severity=%s fp=%s", alertname, severity, fp)
     _investigating = f":mag: **Investigating** `{alertname}` ({severity}) `{fp[:12]}`"
-    await _post_discord(session, webhook, _investigating)
-    await _post_slack(session, slack_channel, _investigating)
+    await _notify(session, severity, _investigating)
 
-    history = await _recall_incidents(session, alert)
-    analysis = await _investigate(session, alert, history)
-    await _retain_triage(session, alert, fp, analysis)
+    history = await _recall_incidents(session, alert) or ""
+    inv = await _investigate(session, alert, history)
+    analysis = inv.text
+    await _retain_triage(session, alert, fp, inv)
 
     # Phase 4: if Holmes opened a PR, create a proposal row and post the
     # triage with Approve/Reject/Revise buttons. Otherwise plain triage.
@@ -996,11 +1113,8 @@ async def _triage(session: ClientSession, alert: dict[str, Any]) -> None:
             f":white_check_mark: **Triage + proposed fix** `{alertname}` "
             f"(proposal #{proposal_id})\n{analysis}"
         )
-        await _post_discord_with_components(
-            session, webhook, _proposed, _button_view(proposal_id)
-        )
-        # Slack mirror (text only — HITL buttons remain Discord-side for now).
-        await _post_slack(session, slack_channel, _proposed)
+        # Buttons are Discord-only; Slack gets text.
+        await _notify(session, severity, _proposed, components=_button_view(proposal_id))
         log.info(
             "triage done: %s proposal #%d pr=%s#%d",
             alertname,
@@ -1014,59 +1128,33 @@ async def _triage(session: ClientSession, alert: dict[str, Any]) -> None:
             f"proposed fix #{proposal_id} {pr_url}",
         )
     else:
-        if analysis.startswith("_Holmes"):
+        if not inv.ok:
             _triaged = f":warning: **Triage inconclusive** `{alertname}`\n{analysis}"
             log.warning("triage inconclusive: %s", alertname)
         else:
             _triaged = f":white_check_mark: **Triage** `{alertname}`\n{analysis}"
             log.info("triage done: %s (no PR proposed)", alertname)
-        await _post_discord(session, webhook, _triaged)
-        await _post_slack(session, slack_channel, _triaged)
+        await _notify(session, severity, _triaged)
         await _post_changelog(
             session,
             f":memo: triaged `{alertname}` ({severity}) → {_no_pr_reason()}",
         )
 
 
-async def _post_discord_with_components(
-    session: ClientSession,
-    webhook: str,
-    content: str,
-    components: dict[str, Any],
-) -> None:
-    """Post a Discord webhook message with button components.
+_tasks: set[asyncio.Task] = set()
 
-    Discord caps content at 2000 chars; if we'd overflow, post the long
-    triage first (plain), then a short follow-up with the buttons.
-    """
-    if not webhook:
-        return
-    if len(content) <= DISCORD_MAX:
-        payload = {"content": content, "username": "argus", **components}
-        for attempt in range(3):
-            try:
-                resp = await session.post(
-                    webhook, json=payload, timeout=ClientTimeout(total=30)
-                )
-                if resp.status == 429:
-                    await asyncio.sleep(float(resp.headers.get("Retry-After", "5")))
-                    continue
-                if resp.status >= 400:
-                    log.warning("discord %s: %s", resp.status, await resp.text())
-                return
-            except Exception as exc:  # noqa: BLE001
-                log.warning("discord post failed (attempt %d): %s", attempt + 1, exc)
-                await asyncio.sleep(2)
-        return
 
-    # Split: long triage first (plain chunks), then short prompt with buttons
-    await _post_discord(session, webhook, content)
-    await _post_discord_with_components(
-        session,
-        webhook,
-        ":point_down: **Review the proposed fix above**",
-        components,
-    )
+def _spawn(coro: Any) -> None:
+    """create_task with a strong ref (else GC can drop it) and failure logging."""
+    task = asyncio.create_task(coro)
+    _tasks.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _tasks.discard(t)
+        if not t.cancelled() and t.exception():
+            log.error("background task failed", exc_info=t.exception())
+
+    task.add_done_callback(_done)
 
 
 # --------------------------------------------------------------------------- #
@@ -1087,10 +1175,10 @@ async def _handle_webhook(request: web.Request) -> web.Response:
             continue
         status = alert.get("status")
         if status == "firing":
-            asyncio.create_task(_triage(session, alert))
+            _spawn(_triage(session, alert))
         elif status == "resolved" and HINDSIGHT_URL:
             # Needs Alertmanager send_resolved: true on the argus receiver.
-            asyncio.create_task(_retain_resolution(session, alert))
+            _spawn(_retain_resolution(session, alert))
 
     return web.Response(text="queued")
 
@@ -1122,8 +1210,8 @@ async def _handle_proposal_action(request: web.Request) -> web.Response:
     except ValueError:
         return web.Response(status=400, text="bad proposal id")
     action = parts[2]
-    if action not in ("approve", "reject"):
-        return web.Response(status=400, text="action must be approve or reject")
+    if action not in _ACTION_HEAD:
+        return web.Response(status=400, text="action must be approve, reject or revise")
 
     try:
         body = await request.json()
@@ -1132,32 +1220,17 @@ async def _handle_proposal_action(request: web.Request) -> web.Response:
     actor = body.get("actor", "api")
     note = body.get("note", "")
 
-    row = _get_proposal(proposal_id)
-    if not row:
+    try:
+        updated, _, msg = await _transition_proposal(
+            request.app["session"], proposal_id, action, actor, note
+        )
+    except ProposalNotFound:
         return web.Response(status=404, text="proposal not found")
-    if row["status"] != "pending":
+    except ProposalNotPending as exc:
         return web.json_response(
-            {"error": f"already {row['status']}", "proposal": dict(row)},
+            {"error": f"already {exc.row['status']}", "proposal": dict(exc.row)},
             status=409,
         )
-
-    session = request.app["session"]
-    if action == "approve":
-        merged, msg = await _merge_pr(session, row["repo"], row["pr_number"])
-        status = "merged" if merged else "approved-pending-merge"
-    else:
-        _, msg = await _close_pr(session, row["repo"], row["pr_number"])
-        status = "rejected"
-
-    updated = _set_proposal_status(
-        proposal_id, status, actor, f"{note} ({msg})".strip()
-    )
-    await _retain_proposal_outcome(session, row, status, actor, f"{note} ({msg})".strip())
-    emoji = ":white_check_mark:" if action == "approve" else ":no_entry:"
-    await _post_changelog(
-        session,
-        f"{emoji} **{status}** #{proposal_id} `{row['alertname']}` by {actor}",
-    )
     return web.json_response(
         {"proposal": dict(updated) if updated else None, "result": msg}
     )
@@ -1177,10 +1250,7 @@ async def _main() -> None:
     # support and demanded a Discord webhook, so a valid Slack-only deployment
     # crashlooped on startup and took alerting down with it. Still fatal when
     # nothing at all is configured, since that would silently blackhole alerts.
-    _has_discord = bool(_DEFAULT_WEBHOOK) or any(CHANNEL_WEBHOOKS.values())
-    _has_slack = bool(SLACK_BOT_TOKEN) and (
-        any(SLACK_CHANNELS.values()) or bool(SLACK_CHANGELOG_CHANNEL)
-    )
+    _has_discord, _has_slack = _sinks()
     if not _has_discord and not _has_slack:
         raise SystemExit(
             "no alert sink configured — set DISCORD_WEBHOOK_DEFAULT / "
